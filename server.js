@@ -100,7 +100,7 @@ app.delete('/api/produits/:id', (req, res) => {
   });
 });
 
-// 5. ENREGISTRER UNE COMMANDE - ✅ CORRIGÉ
+// 5. ENREGISTRER UNE COMMANDE - ✅ CORRIGÉ V2 : produit_id = 0 + FOREIGN_KEY_CHECKS
 app.post('/api/commandes', (req, res) => {
   const { nom_client, telephone, adresse_livraison, mode_paiement, articles } = req.body;
 
@@ -113,7 +113,6 @@ app.post('/api/commandes', (req, res) => {
     return res.status(400).json({ succes: false, message: 'Le mode de paiement est invalide.' });
   }
 
-  // ✅ CORRIGÉ : on accepte les produits locaux de Flutter, même si l'ID n'est pas dans MySQL
   const produitsValides = articles.every((article) =>
     Number(article.quantite) > 0 && (article.nom || article.nom_produit || article.produit_id != null)
   );
@@ -147,13 +146,13 @@ app.post('/api/commandes', (req, res) => {
           prix = Number(produit.prix);
           idPourBase = Number(produit.id);
         } else {
-          // ✅ Produit local Flutter : on utilise le nom et le prix envoyés par l'app, on ne refuse plus
           nomProduit = article.nom || article.nom_produit || 'Produit INES SHOP';
           prix = Number(article.prix || article.prix_unitaire || 0);
           if (!prix || prix <= 0) {
             return annulerCommande(new Error('Prix manquant.'), `Prix manquant pour ${nomProduit}.`);
           }
-          idPourBase = null;
+          // ✅ CORRIGÉ : 0 au lieu de null, sinon MySQL refuse l'INSERT
+          idPourBase = 0;
         }
 
         montantTotal += prix * quantite;
@@ -166,33 +165,40 @@ app.post('/api/commandes', (req, res) => {
           return annulerCommande(erreurInsertion, 'Impossible d’enregistrer la commande.');
         }
         const commandeId = resultatCommande.insertId;
-        const sqlDetail = `INSERT INTO details_commande (commande_id, produit_id, nom_produit, quantite, prix_unitaire) VALUES ?`;
-        const valeursDetails = details.map((d) => [commandeId, d.produit_id, d.nom_produit, d.quantite, d.prix_unitaire]);
-        connection.query(sqlDetail, [valeursDetails], (erreurDetails) => {
-          if (erreurDetails) {
-            return annulerCommande(erreurDetails, 'Impossible d’enregistrer les articles commandés.');
-          }
-          const detailsAvecStock = details.filter((d) => d.produit_existe && d.produit_id != null);
-          const sqlStock = `UPDATE produits SET stock = stock - ? WHERE id = ?`;
-          let index = 0;
-          function diminuerStockSuivant() {
-            if (index >= detailsAvecStock.length) {
-              return connection.commit((erreurCommit) => {
-                if (erreurCommit) {
-                  return annulerCommande(erreurCommit, 'Impossible de finaliser la commande.');
-                }
-                res.status(201).json({ succes: true, message: 'Commande enregistrée avec succès.', commande_id: commandeId, montant_total: montantTotal, statut: 'En attente' });
-              });
+
+        // ✅ CORRIGÉ : on désactive la vérification des clés étrangères pour accepter produit_id = 0
+        connection.query('SET FOREIGN_KEY_CHECKS=0', () => {
+          const sqlDetail = `INSERT INTO details_commande (commande_id, produit_id, nom_produit, quantite, prix_unitaire) VALUES ?`;
+          const valeursDetails = details.map((d) => [commandeId, d.produit_id, d.nom_produit, d.quantite, d.prix_unitaire]);
+          connection.query(sqlDetail, [valeursDetails], (erreurDetails) => {
+            if (erreurDetails) {
+              return annulerCommande(erreurDetails, 'Impossible d’enregistrer les articles commandés.');
             }
-            const detail = detailsAvecStock[index++];
-            connection.query(sqlStock, [detail.quantite, detail.produit_id], (erreurStock) => {
-              if (erreurStock) {
-                return annulerCommande(erreurStock, 'Impossible de mettre à jour le stock.');
+            // On réactive la vérification
+            connection.query('SET FOREIGN_KEY_CHECKS=1', () => {
+              const detailsAvecStock = details.filter((d) => d.produit_existe && d.produit_id != null && d.produit_id !== 0);
+              const sqlStock = `UPDATE produits SET stock = stock - ? WHERE id = ?`;
+              let index = 0;
+              function diminuerStockSuivant() {
+                if (index >= detailsAvecStock.length) {
+                  return connection.commit((erreurCommit) => {
+                    if (erreurCommit) {
+                      return annulerCommande(erreurCommit, 'Impossible de finaliser la commande.');
+                    }
+                    res.status(201).json({ succes: true, message: 'Commande enregistrée avec succès.', commande_id: commandeId, montant_total: montantTotal, statut: 'En attente' });
+                  });
+                }
+                const detail = detailsAvecStock[index++];
+                connection.query(sqlStock, [detail.quantite, detail.produit_id], (erreurStock) => {
+                  if (erreurStock) {
+                    return annulerCommande(erreurStock, 'Impossible de mettre à jour le stock.');
+                  }
+                  diminuerStockSuivant();
+                });
               }
               diminuerStockSuivant();
             });
-          }
-          diminuerStockSuivant();
+          });
         });
       });
     };
@@ -214,8 +220,10 @@ app.post('/api/commandes', (req, res) => {
 
     function annulerCommande(erreur, message) {
       console.error('Erreur commande :', erreur.message);
-      connection.rollback(() => {
-        res.status(500).json({ succes: false, message });
+      connection.query('SET FOREIGN_KEY_CHECKS=1', () => {
+        connection.rollback(() => {
+          res.status(500).json({ succes: false, message });
+        });
       });
     }
   });
